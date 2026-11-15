@@ -185,6 +185,19 @@ validate_path_value() {
   fi
 }
 
+is_valid_domain() {
+  local value="$1"
+
+  [ "${#value}" -le 253 ] &&
+    [[ "$value" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$ ]]
+}
+
+is_valid_port() {
+  local value="$1"
+
+  [[ "$value" =~ ^[0-9]+$ ]] && [ "$value" -ge 1 ] && [ "$value" -le 65535 ]
+}
+
 validate_xray_dir() {
   validate_path_value "XRAY_DIR" "$XRAY_DIR"
   [[ "$XRAY_DIR" == /* ]] || die "XRAY_DIR 必须是绝对路径"
@@ -208,14 +221,10 @@ validate_config() {
   [ -n "$CERT_FILE" ] || die "配置文件中缺少 CERT_FILE"
   [ -n "$KEY_FILE" ] || die "配置文件中缺少 KEY_FILE"
 
-  if [ "${#DOMAIN}" -gt 253 ] ||
-    ! [[ "$DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$ ]]; then
+  if ! is_valid_domain "$DOMAIN"; then
     die "DOMAIN 必须是有效的 DNS 主机名，且每个标签不能以连字符开头或结尾"
   fi
-  if contains_newline "$DOMAIN"; then
-    die "DOMAIN 不能包含换行符"
-  fi
-  if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+  if ! is_valid_port "$PORT"; then
     die "PORT 必须是 1-65535 之间的数字"
   fi
   if ! [[ "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]+$ ]]; then
@@ -311,21 +320,16 @@ detect_xray_arch() {
       echo "32"
       ;;
     *)
-      die "无法自动识别架构，请在配置文件中设置 XRAY_ARCH"
+      return 1
       ;;
   esac
 }
 
 get_latest_xray_version() {
-  local tag
-
-  tag="$(curl --fail --location --retry 3 --connect-timeout 15 --max-time 30 --silent --show-error \
+  curl --fail --location --retry 3 --connect-timeout 15 --max-time 30 --silent --show-error \
     --proto '=https' --proto-redir '=https' \
     "https://api.github.com/repos/XTLS/Xray-core/releases/latest" |
-    python3 -c 'import json, re, sys; tag=json.load(sys.stdin).get("tag_name", ""); print(tag if re.fullmatch(r"v?[0-9]+(\.[0-9]+){2}([.-][A-Za-z0-9.-]+)?", tag) else "")')" \
-    || die "无法获取 Xray 最新版本"
-  [ -n "$tag" ] || die "GitHub 返回的 Xray 版本号无效"
-  printf '%s\n' "${tag#v}"
+    python3 -c 'import json, re, sys; tag=json.load(sys.stdin).get("tag_name", ""); print(tag[1:] if tag.startswith("v") and re.fullmatch(r"v[0-9]+(\.[0-9]+){2}([.-][A-Za-z0-9.-]+)?", tag) else tag if re.fullmatch(r"[0-9]+(\.[0-9]+){2}([.-][A-Za-z0-9.-]+)?", tag) else "")'
 }
 
 resolve_xray_source() {
@@ -333,10 +337,11 @@ resolve_xray_source() {
 
   case "$INSTALL_SOURCE" in
     1)
-      XRAY_VERSION="$(get_latest_xray_version)"
+      XRAY_VERSION="$(get_latest_xray_version)" || die "无法获取 Xray 最新版本"
+      [ -n "$XRAY_VERSION" ] || die "GitHub 返回的 Xray 版本号无效"
       arch="$XRAY_ARCH"
       if [ "$arch" = "auto" ]; then
-        arch="$(detect_xray_arch)"
+        arch="$(detect_xray_arch)" || die "无法自动识别架构，请在配置文件中设置 XRAY_ARCH"
       fi
       XRAY_URL="https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-linux-${arch}.zip"
       log "从 GitHub 下载最新版 Xray ${XRAY_VERSION} (${arch})"
@@ -772,6 +777,8 @@ generate_xuser_script() {
     printf '\n'
     printf 'umask 077\n\n'
     printf 'XRAY_ENV_FILE=%q\n\n' "$XRAY_ENV_FILE"
+    declare -f is_valid_domain is_valid_port detect_xray_arch get_latest_xray_version
+    printf '\n'
     cat <<'EOFXUSER'
 
 if [ -r "$XRAY_ENV_FILE" ]; then
@@ -1102,15 +1109,14 @@ change_port_or_domain() {
   if [ "$field" = "port" ]; then
     prompt="请输入新的监听端口"
     read -r -p "$prompt: " value
-    if ! [[ "$value" =~ ^[0-9]+$ ]] || [ "$value" -lt 1 ] || [ "$value" -gt 65535 ]; then
+    if ! is_valid_port "$value"; then
       err "端口必须是 1-65535 之间的数字"
       return 1
     fi
   else
     prompt="请输入新的域名"
     read -r -p "$prompt: " value
-    if [ "${#value}" -gt 253 ] ||
-      ! [[ "$value" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$ ]]; then
+    if ! is_valid_domain "$value"; then
       err "请输入有效的 DNS 域名"
       return 1
     fi
@@ -1309,13 +1315,6 @@ show_xray_logs() {
   journalctl -u "$SERVICE_NAME" -n 100 --no-pager
 }
 
-latest_release_version() {
-  curl --fail --location --retry 3 --connect-timeout 15 --max-time 30 --silent --show-error \
-    --proto '=https' --proto-redir '=https' \
-    "https://api.github.com/repos/XTLS/Xray-core/releases/latest" |
-    python3 -c 'import json, re, sys; tag=json.load(sys.stdin).get("tag_name", ""); print(tag[1:] if tag.startswith("v") and re.fullmatch(r"v[0-9]+(\.[0-9]+){2}([.-][A-Za-z0-9.-]+)?", tag) else tag if re.fullmatch(r"[0-9]+(\.[0-9]+){2}([.-][A-Za-z0-9.-]+)?", tag) else "")'
-}
-
 update_xray_latest() {
   local version
   local arch
@@ -1339,7 +1338,7 @@ update_xray_latest() {
     return 1
   fi
 
-  version="$(latest_release_version)" || {
+  version="$(get_latest_xray_version)" || {
     err "无法获取 Xray 最新版本"
     return 1
   }
@@ -1350,14 +1349,10 @@ update_xray_latest() {
 
   arch="$XRAY_ARCH"
   if [ "$arch" = "auto" ]; then
-    case "$(uname -m)" in
-      x86_64|amd64) arch="64" ;;
-      aarch64|arm64) arch="arm64-v8a" ;;
-      armv7l|armv7*) arch="arm32-v7a" ;;
-      armv6l|armv6*) arch="arm32-v6" ;;
-      i386|i686) arch="32" ;;
-      *) err "无法自动识别架构，请在环境文件中设置 XRAY_ARCH"; return 1 ;;
-    esac
+    arch="$(detect_xray_arch)" || {
+      err "无法自动识别架构，请在环境文件中设置 XRAY_ARCH"
+      return 1
+    }
   fi
 
   update_dir="$(mktemp -d "${TMPDIR:-/tmp}/xray_update.XXXXXX")" || return 1
