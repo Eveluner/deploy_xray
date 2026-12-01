@@ -2,9 +2,9 @@
 set -Eeuo pipefail
 umask 077
 
-DEFAULT_CONFIG_FILE="/root/xray_install_ufw.conf"
+DEFAULT_CONFIG_FILE="/root/xray_reality_install.conf"
 DEFAULT_VLESS_FLOW="xtls-rprx-vision"
-DEFAULT_SERVICE_NAME="xray"
+DEFAULT_SERVICE_NAME="xray-reality"
 
 if [ "$#" -gt 1 ]; then
   echo "用法: $0 [配置文件路径]" >&2
@@ -98,14 +98,17 @@ generate_config_template() {
 # Xray 自动安装配置文件
 # 配置文件采用 shell 变量格式，请只保存到可信路径。
 
-# 必填项
+# 必填项（DOMAIN 可填写服务器域名或 IPv4 地址）
 DOMAIN="example.com"
 PORT="443"
-CERT_FILE="/path/to/cert.pem"
-KEY_FILE="/path/to/key.pem"
+REALITY_SERVER_NAME="www.microsoft.com"
+REALITY_DEST="www.microsoft.com:443"
+
+# 可选项：留空时自动生成；重装时会沿用已有 REALITY 密钥和 short ID
+REALITY_SHORT_ID=""
 
 # 可选项
-XRAY_DIR="/root/xray"
+XRAY_DIR="/root/xray_reality"
 # XRAY_VERSION 会从安装后的 Xray 二进制自动识别，无需手动设置。
 XRAY_ARCH="auto"
 VLESS_FLOW="xtls-rprx-vision"
@@ -117,15 +120,11 @@ XRAY_URL=""
 XRAY_ZIP_LOCAL=""
 
 # 文件保存路径
-INFO_FILE="/root/xray_info.txt"
-XUSER_SCRIPT="/root/xuser.sh"
-XRAY_ENV_FILE="/root/.xray_env"
+INFO_FILE="/root/xray_reality_info.txt"
+XUSER_SCRIPT="/root/xuser_reality.sh"
+XRAY_ENV_FILE="/root/.xray_reality_env"
 SYSTEMD_DIR="/etc/systemd/system"
-SERVICE_NAME="xray"
-
-# UFW 管理：auto 优先使用当前 SSH 连接端口，否则读取 sshd 配置。
-# 若 UFW 未启用且无法识别 SSH 端口，脚本会停止启用防火墙并提示手动设置。
-UFW_SSH_PORT="auto"
+SERVICE_NAME="xray-reality"
 CONFIGEOF
 
   chmod 600 "$template_path"
@@ -135,23 +134,25 @@ CONFIGEOF
   echo "关键参数说明:"
   echo "  DOMAIN        - 服务器域名（必填，不能保留 example.com）"
   echo "  PORT          - 监听端口（必填，1-65535）"
-  echo "  CERT_FILE     - SSL 证书文件路径（必填）"
-  echo "  KEY_FILE      - SSL 私钥文件路径（必填）"
+  echo "  REALITY_SERVER_NAME - REALITY 伪装域名（需与目标站点证书域名匹配）"
+  echo "  REALITY_DEST  - REALITY 伪装目标，格式为 域名:端口"
+  echo "  REALITY_SHORT_ID - 可选 short ID（偶数位十六进制，最多 16 位）"
   echo "  INSTALL_SOURCE - 1=GitHub 最新版, 2=用户指定下载链接, 3=本地 zip 文件"
   echo "  XRAY_URL      - INSTALL_SOURCE=2 时填写下载链接"
   echo "  XRAY_ZIP_LOCAL- INSTALL_SOURCE=3 时填写本地 zip 文件路径"
   echo "  XRAY_ARCH     - auto/64/arm64-v8a/arm32-v7a 等 release 架构名"
-  echo "  UFW_SSH_PORT  - UFW 未启用时需放行的 SSH 端口；默认 auto"
   echo
 }
 
 normalize_config() {
   DOMAIN="${DOMAIN:-}"
   PORT="${PORT:-}"
-  CERT_FILE="${CERT_FILE:-}"
-  KEY_FILE="${KEY_FILE:-}"
+  REALITY_SERVER_NAME="${REALITY_SERVER_NAME:-www.microsoft.com}"
+  REALITY_DEST="${REALITY_DEST:-${REALITY_SERVER_NAME}:443}"
+  REALITY_SHORT_ID="${REALITY_SHORT_ID:-}"
+  REALITY_PRIVATE_KEY="${REALITY_PRIVATE_KEY:-}"
 
-  XRAY_DIR="${XRAY_DIR:-/root/xray}"
+  XRAY_DIR="${XRAY_DIR:-/root/xray_reality}"
   while [[ "$XRAY_DIR" == */ ]]; do
     XRAY_DIR="${XRAY_DIR%/}"
   done
@@ -163,13 +164,12 @@ normalize_config() {
   XRAY_URL="${XRAY_URL:-}"
   XRAY_ZIP_LOCAL="${XRAY_ZIP_LOCAL:-}"
 
-  INFO_FILE="${INFO_FILE:-/root/xray_info.txt}"
-  XUSER_SCRIPT="${XUSER_SCRIPT:-/root/xuser.sh}"
-  XRAY_ENV_FILE="${XRAY_ENV_FILE:-/root/.xray_env}"
+  INFO_FILE="${INFO_FILE:-/root/xray_reality_info.txt}"
+  XUSER_SCRIPT="${XUSER_SCRIPT:-/root/xuser_reality.sh}"
+  XRAY_ENV_FILE="${XRAY_ENV_FILE:-/root/.xray_reality_env}"
   SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
   SYSTEMD_DIR="${SYSTEMD_DIR%/}"
   SERVICE_NAME="${SERVICE_NAME:-$DEFAULT_SERVICE_NAME}"
-  UFW_SSH_PORT="${UFW_SSH_PORT:-auto}"
 
   CONFIG_FILE="$XRAY_DIR/config.json"
   XRAY_BIN="$XRAY_DIR/xray"
@@ -198,6 +198,21 @@ is_valid_domain() {
     [[ "$value" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*$ ]]
 }
 
+is_valid_host() {
+  local value="$1"
+  local octet
+  local -a octets
+
+  if is_valid_domain "$value"; then
+    return 0
+  fi
+  [[ "$value" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  IFS='.' read -r -a octets <<< "$value"
+  for octet in "${octets[@]}"; do
+    (( 10#$octet <= 255 )) || return 1
+  done
+}
+
 is_valid_port() {
   local value="$1"
 
@@ -224,25 +239,35 @@ validate_config() {
   [ -n "$DOMAIN" ] || die "配置文件中缺少 DOMAIN"
   [ "$DOMAIN" != "example.com" ] || die "请先把 DOMAIN 从 example.com 改为真实域名"
   [ -n "$PORT" ] || die "配置文件中缺少 PORT"
-  [ -n "$CERT_FILE" ] || die "配置文件中缺少 CERT_FILE"
-  [ -n "$KEY_FILE" ] || die "配置文件中缺少 KEY_FILE"
-
-  if ! is_valid_domain "$DOMAIN"; then
-    die "DOMAIN 必须是有效的 DNS 主机名，且每个标签不能以连字符开头或结尾"
+  if ! is_valid_host "$DOMAIN"; then
+    die "DOMAIN 必须是有效的 DNS 主机名或 IPv4 地址"
   fi
   if ! is_valid_port "$PORT"; then
     die "PORT 必须是 1-65535 之间的数字"
-  fi
-  if [ "$UFW_SSH_PORT" != "auto" ] && ! is_valid_port "$UFW_SSH_PORT"; then
-    die "UFW_SSH_PORT 必须是 auto 或 1-65535 之间的数字"
   fi
   if ! [[ "$SERVICE_NAME" =~ ^[A-Za-z0-9_.@-]+$ ]]; then
     die "SERVICE_NAME 只能包含字母、数字、点、下划线、@ 和连字符"
   fi
 
   validate_xray_dir
-  validate_path_value "CERT_FILE" "$CERT_FILE"
-  validate_path_value "KEY_FILE" "$KEY_FILE"
+  if ! is_valid_domain "$REALITY_SERVER_NAME"; then
+    die "REALITY_SERVER_NAME 必须是有效的 DNS 主机名"
+  fi
+  if ! [[ "$REALITY_DEST" =~ ^[A-Za-z0-9.-]+:[0-9]{1,5}$ ]]; then
+    die "REALITY_DEST 格式必须为 域名:端口"
+  fi
+  local reality_dest_host="${REALITY_DEST%:*}"
+  local reality_dest_port="${REALITY_DEST##*:}"
+  if ! is_valid_host "$reality_dest_host"; then
+    die "REALITY_DEST 中的目标主机名或 IPv4 地址无效"
+  fi
+  if ! is_valid_port "$reality_dest_port"; then
+    die "REALITY_DEST 中的端口必须是 1-65535 之间的数字"
+  fi
+  if [ -n "$REALITY_SHORT_ID" ] &&
+    ! [[ "$REALITY_SHORT_ID" =~ ^([0-9a-fA-F]{2}){1,8}$ ]]; then
+    die "REALITY_SHORT_ID 必须为 2 到 16 位偶数长度的十六进制字符串"
+  fi
   validate_path_value "INFO_FILE" "$INFO_FILE"
   validate_path_value "XUSER_SCRIPT" "$XUSER_SCRIPT"
   validate_path_value "XRAY_ENV_FILE" "$XRAY_ENV_FILE"
@@ -254,11 +279,6 @@ validate_config() {
   if ! [[ "$XRAY_ARCH" =~ ^[A-Za-z0-9._-]+$ ]]; then
     die "XRAY_ARCH 只能包含字母、数字、点、下划线和连字符"
   fi
-
-  [ -f "$CERT_FILE" ] || die "证书文件不存在: $CERT_FILE"
-  [ -r "$CERT_FILE" ] || die "证书文件不可读: $CERT_FILE"
-  [ -f "$KEY_FILE" ] || die "私钥文件不存在: $KEY_FILE"
-  [ -r "$KEY_FILE" ] || die "私钥文件不可读: $KEY_FILE"
 
   case "$INSTALL_SOURCE" in
     1) ;;
@@ -309,133 +329,6 @@ ensure_dependencies() {
     log "安装依赖: ${missing[*]}"
     install_pkg "${missing[@]}"
   fi
-}
-
-ufw_error() {
-  echo "[ERR] $*" >&2
-}
-
-ufw_get_ssh_ports() {
-  local server_port
-  local sshd_output
-  local ports
-
-  if [ "$UFW_SSH_PORT" != "auto" ]; then
-    printf '%s\n' "$UFW_SSH_PORT"
-    return 0
-  fi
-
-  if [ -n "${SSH_CONNECTION:-}" ]; then
-    read -r _ _ _ server_port <<< "$SSH_CONNECTION"
-    if is_valid_port "${server_port:-}"; then
-      printf '%s\n' "$server_port"
-      return 0
-    fi
-  fi
-
-  if command -v sshd >/dev/null 2>&1; then
-    sshd_output="$(sshd -T 2>/dev/null)" || return 1
-    ports="$(printf '%s\n' "$sshd_output" | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }' | sort -nu)" || return 1
-    [ -n "$ports" ] || return 1
-    printf '%s\n' "$ports"
-    return 0
-  fi
-
-  return 1
-}
-
-ufw_port_is_allowed() {
-  local port="$1"
-  local status="$2"
-
-  if [[ "$status" == *"Status: active"* ]]; then
-    printf '%s\n' "$status" | awk -v rule="${port}/tcp" '
-      $1 == rule && $2 == "ALLOW" && $3 == "IN" && $4 == "Anywhere" { allowed = 1 }
-      $1 == rule && $2 == "(v6)" && $3 == "ALLOW" && $4 == "IN" && $5 == "Anywhere" { allowed = 1 }
-      END { exit !allowed }
-    '
-  else
-    LC_ALL=C ufw show added 2>/dev/null | awk -v port="$port" '
-      $1 == "ufw" && $2 == "allow" && ($3 == port || $3 == port "/tcp") { allowed = 1 }
-      END { exit !allowed }
-    '
-  fi
-}
-
-ufw_ensure_port_rule() {
-  local port="$1"
-  local status
-
-  status="$(LC_ALL=C ufw status)" || {
-    ufw_error "无法读取 UFW 状态"
-    return 1
-  }
-  if ! ufw_port_is_allowed "$port" "$status"; then
-    ufw allow "${port}/tcp" || {
-      ufw_error "无法在 UFW 中放行 TCP 端口 $port"
-      return 1
-    }
-  fi
-}
-
-ufw_repair_for_port() {
-  local port="$1"
-  local status
-  local ssh_ports
-  local ssh_port
-
-  if ! command -v ufw >/dev/null 2>&1; then
-    echo "[WARN] 未检测到 UFW，跳过主机防火墙规则管理"
-    return 0
-  fi
-  if ! is_valid_port "$port"; then
-    ufw_error "无效的 Xray 端口: $port"
-    return 1
-  fi
-
-  status="$(LC_ALL=C ufw status)" || {
-    ufw_error "无法读取 UFW 状态"
-    return 1
-  }
-  if [[ "$status" != *"Status: active"* ]]; then
-    ssh_ports="$(ufw_get_ssh_ports)" || {
-      ufw_error "UFW 尚未启用，且无法安全识别 SSH 端口；请在配置文件中设置 UFW_SSH_PORT 后重试"
-      return 1
-    }
-  fi
-
-  ufw_ensure_port_rule "$port" || return 1
-
-  if [[ "$status" != *"Status: active"* ]]; then
-    while IFS= read -r ssh_port; do
-      [ -n "$ssh_port" ] || continue
-      if ! is_valid_port "$ssh_port"; then
-        ufw_error "无法安全识别有效的 SSH 端口，请设置 UFW_SSH_PORT"
-        return 1
-      fi
-      ufw_ensure_port_rule "$ssh_port" || return 1
-    done <<< "$ssh_ports"
-
-    ufw --force enable || {
-      ufw_error "启用 UFW 失败"
-      return 1
-    }
-  fi
-
-  status="$(LC_ALL=C ufw status)" || {
-    ufw_error "无法复查 UFW 状态"
-    return 1
-  }
-  if [[ "$status" != *"Status: active"* ]]; then
-    ufw_error "UFW 未处于启用状态"
-    return 1
-  fi
-  if ! ufw_port_is_allowed "$port" "$status"; then
-    ufw_error "UFW 中未确认 TCP 端口 $port 已放行"
-    return 1
-  fi
-
-  echo "[OK] UFW 已启用，TCP 端口 $port 已放行"
 }
 
 detect_xray_arch() {
@@ -524,17 +417,91 @@ detect_candidate_xray_version() {
 
 write_xray_config() {
   local new_uuid
+  local existing_reality
+  local existing_private
+  local existing_short_id
+  local key_output
+  local key_values
 
   new_uuid="$("$XRAY_CANDIDATE" uuid)"
 
   CONFIG_CANDIDATE="$TMP_DIR/config.json"
 
+  existing_private=""
+  existing_short_id=""
+  if [ -f "$CONFIG_FILE" ]; then
+    existing_reality="$(python3 - "$CONFIG_FILE" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    config = json.load(f)
+try:
+    reality = config["inbounds"][0]["streamSettings"]["realitySettings"]
+except (KeyError, IndexError, TypeError):
+    reality = {}
+private_key = reality.get("privateKey", "")
+short_ids = reality.get("shortIds", [])
+short_id = short_ids[0] if isinstance(short_ids, list) and short_ids else ""
+print(f"{private_key}\t{short_id}")
+PY
+)" || die "无法读取现有 Reality 配置"
+    IFS=$'\t' read -r existing_private existing_short_id <<< "$existing_reality"
+  fi
+
+  REALITY_PRIVATE_KEY="${REALITY_PRIVATE_KEY:-$existing_private}"
+  if [ -z "$REALITY_PRIVATE_KEY" ]; then
+    key_output="$("$XRAY_CANDIDATE" x25519)" || die "无法生成 REALITY 密钥"
+    key_values="$(python3 -c '
+import re
+import sys
+values = {}
+for line in sys.stdin:
+    match = re.match(r"\s*([^:]+)\s*:\s*(\S+)", line)
+    if match:
+        values[match.group(1).strip().lower().replace(" ", "")] = match.group(2)
+private = values.get("privatekey", "")
+public = values.get("password") or values.get("publickey", "")
+if not private or not public:
+    raise SystemExit("[ERR] 无法解析 xray x25519 输出")
+print(private)
+print(public)
+' <<< "$key_output")" || die "无法解析 REALITY 密钥"
+    mapfile -t key_pair <<< "$key_values"
+    REALITY_PRIVATE_KEY="${key_pair[0]}"
+    REALITY_PUBLIC_KEY="${key_pair[1]}"
+  else
+    key_output="$("$XRAY_CANDIDATE" x25519 -i "$REALITY_PRIVATE_KEY")" ||
+      die "无法从 REALITY 私钥推导公钥"
+    REALITY_PUBLIC_KEY="$(python3 -c '
+import re
+import sys
+values = {}
+for line in sys.stdin:
+    match = re.match(r"\s*([^:]+)\s*:\s*(\S+)", line)
+    if match:
+        values[match.group(1).strip().lower().replace(" ", "")] = match.group(2)
+public = values.get("password") or values.get("publickey", "")
+if not public:
+    raise SystemExit("[ERR] 无法解析 xray x25519 公钥")
+print(public)
+' <<< "$key_output")" || die "无法解析 REALITY 公钥"
+  fi
+
+  if [ -z "$REALITY_SHORT_ID" ]; then
+    REALITY_SHORT_ID="$existing_short_id"
+  fi
+  if [ -z "$REALITY_SHORT_ID" ]; then
+    REALITY_SHORT_ID="$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+  fi
+
   CONFIG_FILE_OUT="$CONFIG_FILE" \
   CONFIG_FILE_CANDIDATE="$CONFIG_CANDIDATE" \
-  DOMAIN_VALUE="$DOMAIN" \
   PORT_VALUE="$PORT" \
-  CERT_VALUE="$CERT_FILE" \
-  KEY_VALUE="$KEY_FILE" \
+  REALITY_SERVER_NAME_VALUE="$REALITY_SERVER_NAME" \
+  REALITY_DEST_VALUE="$REALITY_DEST" \
+  REALITY_PRIVATE_KEY_VALUE="$REALITY_PRIVATE_KEY" \
+  REALITY_SHORT_ID_VALUE="$REALITY_SHORT_ID" \
   UUID_VALUE="$new_uuid" \
   FLOW_VALUE="$VLESS_FLOW" \
   REMARK_VALUE="$INITIAL_REMARK" \
@@ -601,20 +568,14 @@ config = {
             },
             "streamSettings": {
                 "network": "tcp",
-                "security": "tls",
-                "tlsSettings": {
-                    "serverName": os.environ["DOMAIN_VALUE"],
-                    "certificates": [
-                        {
-                            "certificateFile": os.environ["CERT_VALUE"],
-                            "keyFile": os.environ["KEY_VALUE"],
-                        },
-                    ],
-                    "minVersion": "1.3",
-                    "cipherSuites": "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384",
-                    "alpn": ["h2"],
-                    "preferServerCipherSuites": False,
-                    "rejectUnknownSni": True,
+                "security": "reality",
+                "realitySettings": {
+                    "show": False,
+                    "target": os.environ["REALITY_DEST_VALUE"],
+                    "xver": 0,
+                    "serverNames": [os.environ["REALITY_SERVER_NAME_VALUE"]],
+                    "privateKey": os.environ["REALITY_PRIVATE_KEY_VALUE"],
+                    "shortIds": [os.environ["REALITY_SHORT_ID_VALUE"]],
                 },
                 "sockopt": {
                     "tcpFastOpen": True,
@@ -767,7 +728,7 @@ write_systemd_service() {
 
   cat > "$SERVICE_FILE" << EOF
 [Unit]
-Description=Xray Service
+Description=Xray Reality Service
 Documentation=https://github.com/XTLS/Xray-core
 After=network-online.target nss-lookup.target
 Wants=network-online.target
@@ -809,26 +770,27 @@ restart_service() {
 write_info_file() {
   ensure_parent_dir "$INFO_FILE"
   VLESS_LINK="$(
-    python3 - "$CONFIG_FILE" "$INFO_FILE" "$XRAY_DIR" "$XRAY_VERSION" "$DOMAIN" "$PORT" "$VLESS_FLOW" <<'PY'
+    python3 - "$CONFIG_FILE" "$INFO_FILE" "$XRAY_DIR" "$XRAY_VERSION" "$DOMAIN" "$PORT" "$VLESS_FLOW" "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" <<'PY'
 import json
 import os
 import sys
 import tempfile
 from urllib.parse import quote, urlencode
 
-config_file, info_file, xray_dir, version, domain, port, default_flow = sys.argv[1:8]
+config_file, info_file, xray_dir, version, domain, port, default_flow, public_key, default_short_id = sys.argv[1:10]
 
-def make_link(uuid, remark, flow, alpn):
+def make_link(uuid, remark, flow, server_name, short_id):
     params = [("encryption", "none")]
     if flow:
         params.append(("flow", flow))
     params.extend([
-        ("security", "tls"),
+        ("security", "reality"),
+        ("sni", server_name),
+        ("fp", "chrome"),
+        ("pbk", public_key),
+        ("sid", short_id),
         ("type", "tcp"),
-        ("sni", domain),
     ])
-    if alpn:
-        params.append(("alpn", alpn))
     return f"vless://{uuid}@{domain}:{port}?{urlencode(params)}#{quote(remark, safe='')}"
 
 with open(config_file, "r", encoding="utf-8") as f:
@@ -836,14 +798,12 @@ with open(config_file, "r", encoding="utf-8") as f:
 
 inbound = config.get("inbounds", [{}])[0]
 stream_settings = inbound.get("streamSettings", {})
-tls_settings = stream_settings.get("tlsSettings", {})
-domain = tls_settings.get("serverName") or domain
+reality_settings = stream_settings.get("realitySettings", {})
+server_names = reality_settings.get("serverNames", [])
+server_name = server_names[0] if server_names else ""
+short_ids = reality_settings.get("shortIds", [])
+short_id = short_ids[0] if short_ids else default_short_id
 port = str(inbound.get("port") or port)
-alpn = tls_settings.get("alpn", [])
-if isinstance(alpn, list):
-    alpn = ",".join(alpn)
-elif not isinstance(alpn, str):
-    alpn = ""
 clients = inbound.get("settings", {}).get("clients", [])
 first_link = ""
 
@@ -856,13 +816,14 @@ try:
         f.write(f"Xray 版本: {version}\n")
         f.write(f"域名: {domain}\n")
         f.write(f"端口: {port}\n\n")
+        f.write(f"REALITY 伪装域名: {server_name}\n")
         f.write("VLESS 连接信息:\n")
         f.write("================\n\n")
         for client in clients:
             uuid = client.get("id", "")
             remark = client.get("email", "未命名用户")
             flow = client.get("flow", default_flow)
-            link = make_link(uuid, remark, flow, alpn)
+            link = make_link(uuid, remark, flow, server_name, short_id)
             if not first_link:
                 first_link = link
             f.write(f"备注: {remark}\n")
@@ -894,13 +855,14 @@ write_env_file() {
     printf 'export XRAY_VERSION=%q\n' "$XRAY_VERSION"
     printf 'export XRAY_ARCH=%q\n' "$XRAY_ARCH"
     printf 'export VLESS_FLOW=%q\n' "$VLESS_FLOW"
-    printf 'export CERT_FILE=%q\n' "$CERT_FILE"
-    printf 'export KEY_FILE=%q\n' "$KEY_FILE"
+    printf 'export REALITY_SERVER_NAME=%q\n' "$REALITY_SERVER_NAME"
+    printf 'export REALITY_DEST=%q\n' "$REALITY_DEST"
+    printf 'export REALITY_PUBLIC_KEY=%q\n' "$REALITY_PUBLIC_KEY"
+    printf 'export REALITY_SHORT_ID=%q\n' "$REALITY_SHORT_ID"
     printf 'export SYSTEMD_DIR=%q\n' "$SYSTEMD_DIR"
     printf 'export SERVICE_NAME=%q\n' "$SERVICE_NAME"
     printf 'export DOMAIN=%q\n' "$DOMAIN"
     printf 'export PORT=%q\n' "$PORT"
-    printf 'export UFW_SSH_PORT=%q\n' "$UFW_SSH_PORT"
   } > "$XRAY_ENV_FILE"
   chmod 600 "$XRAY_ENV_FILE"
 }
@@ -914,8 +876,7 @@ generate_xuser_script() {
     printf '\n'
     printf 'umask 077\n\n'
     printf 'XRAY_ENV_FILE=%q\n\n' "$XRAY_ENV_FILE"
-    declare -f is_valid_domain is_valid_port detect_xray_arch get_latest_xray_version \
-      ufw_error ufw_get_ssh_ports ufw_port_is_allowed ufw_ensure_port_rule ufw_repair_for_port
+    declare -f is_valid_domain is_valid_host is_valid_port detect_xray_arch get_latest_xray_version
     printf '\n'
     cat <<'EOFXUSER'
 
@@ -924,23 +885,23 @@ if [ -r "$XRAY_ENV_FILE" ]; then
   source "$XRAY_ENV_FILE"
 fi
 
-XRAY_DIR="${XRAY_DIR:-/root/xray}"
+XRAY_DIR="${XRAY_DIR:-/root/xray_reality}"
 CONFIG_FILE="${CONFIG_FILE:-$XRAY_DIR/config.json}"
 BIN="${BIN:-$XRAY_DIR/xray}"
-INFO_FILE="${INFO_FILE:-/root/xray_info.txt}"
-XUSER_SCRIPT="${XUSER_SCRIPT:-/root/xuser.sh}"
+INFO_FILE="${INFO_FILE:-/root/xray_reality_info.txt}"
+XUSER_SCRIPT="${XUSER_SCRIPT:-/root/xuser_reality.sh}"
 XRAY_VERSION="${XRAY_VERSION:-unknown}"
 XRAY_ARCH="${XRAY_ARCH:-auto}"
 VLESS_FLOW="${VLESS_FLOW:-xtls-rprx-vision}"
+REALITY_SERVER_NAME="${REALITY_SERVER_NAME:-www.microsoft.com}"
+REALITY_PUBLIC_KEY="${REALITY_PUBLIC_KEY:-}"
+REALITY_SHORT_ID="${REALITY_SHORT_ID:-}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 SYSTEMD_DIR="${SYSTEMD_DIR%/}"
-SERVICE_NAME="${SERVICE_NAME:-xray}"
-UFW_SSH_PORT="${UFW_SSH_PORT:-auto}"
+SERVICE_NAME="${SERVICE_NAME:-xray-reality}"
 SERVICE_FILE="${SYSTEMD_DIR}/${SERVICE_NAME}.service"
 DOMAIN="${DOMAIN:-}"
 PORT="${PORT:-}"
-CERT_FILE="${CERT_FILE:-}"
-KEY_FILE="${KEY_FILE:-}"
 
 err() {
   echo "[ERR] $*" >&2
@@ -984,34 +945,16 @@ if not isinstance(inbounds, list) or not inbounds or not isinstance(inbounds[0],
 
 inbound = inbounds[0]
 field = sys.argv[2]
-if field in ("domain", "certificate", "key"):
-    stream_settings = inbound.get("streamSettings", {})
-    if not isinstance(stream_settings, dict):
-        raise SystemExit("[ERR] 配置文件中的 streamSettings 格式无效")
-    tls_settings = stream_settings.get("tlsSettings", {})
-    if not isinstance(tls_settings, dict):
-        raise SystemExit("[ERR] 配置文件中的 tlsSettings 格式无效")
-    if field == "domain":
-        value = tls_settings.get("serverName")
-    else:
-        certificates = tls_settings.get("certificates", [])
-        if not isinstance(certificates, list) or not certificates or not isinstance(certificates[0], dict):
-            raise SystemExit("[ERR] 配置文件中没有有效的证书设置")
-        value = certificates[0].get("certificate" if field == "certificate" else "key")
-else:
+if field == "port":
     value = inbound.get("port")
+else:
+    raise SystemExit("[ERR] 不支持的配置字段")
 print(value or "")
 PY
 }
 
 current_domain() {
   local value
-
-  value="$(read_config_field domain)" || return 1
-  if [ -n "$value" ]; then
-    printf '%s\n' "$value"
-    return 0
-  fi
 
   if [ -n "${DOMAIN:-}" ]; then
     printf '%s\n' "$DOMAIN"
@@ -1034,20 +977,6 @@ current_port() {
   else
     get_info_value "端口"
   fi
-}
-
-current_certificate() {
-  local value
-
-  value="$(read_config_field certificate)" || return 1
-  printf '%s\n' "${value:-${CERT_FILE:-}}"
-}
-
-current_key() {
-  local value
-
-  value="$(read_config_field key)" || return 1
-  printf '%s\n' "${value:-${KEY_FILE:-}}"
 }
 
 make_backup() {
@@ -1078,9 +1007,6 @@ restart_xray() {
     err "当前系统不支持 systemd"
     return 1
   fi
-  local port
-  port="$(current_port)" || return 1
-  ufw_repair_for_port "$port" || return 1
   systemctl restart "$SERVICE_NAME"
 }
 
@@ -1137,13 +1063,14 @@ save_runtime_env() {
     printf 'export XRAY_VERSION=%q\n' "$XRAY_VERSION"
     printf 'export XRAY_ARCH=%q\n' "$XRAY_ARCH"
     printf 'export VLESS_FLOW=%q\n' "$VLESS_FLOW"
-    printf 'export CERT_FILE=%q\n' "$CERT_FILE"
-    printf 'export KEY_FILE=%q\n' "$KEY_FILE"
+    printf 'export REALITY_SERVER_NAME=%q\n' "$REALITY_SERVER_NAME"
+    printf 'export REALITY_DEST=%q\n' "$REALITY_DEST"
+    printf 'export REALITY_PUBLIC_KEY=%q\n' "$REALITY_PUBLIC_KEY"
+    printf 'export REALITY_SHORT_ID=%q\n' "$REALITY_SHORT_ID"
     printf 'export SYSTEMD_DIR=%q\n' "$SYSTEMD_DIR"
     printf 'export SERVICE_NAME=%q\n' "$SERVICE_NAME"
     printf 'export DOMAIN=%q\n' "$DOMAIN"
     printf 'export PORT=%q\n' "$PORT"
-    printf 'export UFW_SSH_PORT=%q\n' "$UFW_SSH_PORT"
   } > "$temp_file" || {
     rm -f "$temp_file"
     return 1
@@ -1161,7 +1088,7 @@ write_runtime_service() {
   temp_file="$(mktemp "${SERVICE_FILE}.new.XXXXXX")" || return 1
   cat > "$temp_file" << EOF
 [Unit]
-Description=Xray Service
+Description=Xray Reality Service
 Documentation=https://github.com/XTLS/Xray-core
 After=network-online.target nss-lookup.target
 Wants=network-online.target
@@ -1205,19 +1132,10 @@ try:
     inbound = config["inbounds"][0]
     if field == "port":
         inbound["port"] = int(value)
+    elif field == "server_name":
+        inbound["streamSettings"]["realitySettings"]["serverNames"] = [value]
     else:
-        tls = inbound["streamSettings"]["tlsSettings"]
-        if field == "domain":
-            tls["serverName"] = value
-        else:
-            certificates = tls.get("certificates")
-            if not isinstance(certificates, list) or not certificates or not isinstance(certificates[0], dict):
-                raise ValueError("配置文件中没有有效的证书设置")
-            if field == "certificates":
-                certificates[0]["certificate"] = value
-                certificates[0]["key"] = extra
-            else:
-                certificates[0]["certificate" if field == "certificate" else "key"] = value
+        raise ValueError("不支持的配置字段")
 except (KeyError, IndexError, TypeError, ValueError) as exc:
     raise SystemExit(f"[ERR] 无法更新配置: {exc}")
 
@@ -1259,17 +1177,24 @@ change_port_or_domain() {
   else
     prompt="请输入新的域名"
     read -r -p "$prompt: " value
-    if ! is_valid_domain "$value"; then
-      err "请输入有效的 DNS 域名"
+    if ! is_valid_host "$value"; then
+      err "请输入有效的 DNS 域名或 IPv4 地址"
       return 1
     fi
   fi
 
-  change_config_field "$field" "$value" || return 1
   if [ "$field" = "port" ]; then
+    change_config_field "$field" "$value" || return 1
     PORT="$value"
   else
     DOMAIN="$value"
+    save_runtime_env || {
+      err "无法保存环境文件: $XRAY_ENV_FILE"
+      return 1
+    }
+    update_info || return 1
+    echo "[OK] 已更新连接地址；服务无需重启"
+    return 0
   fi
   save_runtime_env || {
     err "配置已生效，但无法保存环境文件: $XRAY_ENV_FILE"
@@ -1277,42 +1202,25 @@ change_port_or_domain() {
   }
   if [ "$field" = "port" ]; then
     echo "[OK] 已更新监听端口，Xray 已重启"
-  else
-    echo "[OK] 已更新域名，Xray 已重启"
   fi
 }
 
-change_certificate_paths() {
-  local certificate
-  local key
-  local current_certificate_path
-  local current_key_path
+change_reality_server_name() {
+  local server_name
 
-  current_certificate_path="$(current_certificate)" || return 1
-  current_key_path="$(current_key)" || return 1
-  echo "当前证书: $current_certificate_path"
-  echo "当前私钥: $current_key_path"
-  read -r -p "请输入新的证书文件完整路径: " certificate
-  read -r -p "请输入新的私钥文件完整路径: " key
-  if [ -z "$certificate" ] || [[ "$certificate" == *$'\n'* || "$certificate" == *$'\r'* ]] ||
-    [ ! -f "$certificate" ] || [ ! -r "$certificate" ]; then
-    err "证书文件不存在或不可读"
-    return 1
-  fi
-  if [ -z "$key" ] || [[ "$key" == *$'\n'* || "$key" == *$'\r'* ]] ||
-    [ ! -f "$key" ] || [ ! -r "$key" ]; then
-    err "私钥文件不存在或不可读"
+  read -r -p "请输入新的 REALITY 伪装域名: " server_name
+  if ! is_valid_domain "$server_name"; then
+    err "请输入有效的 DNS 域名"
     return 1
   fi
 
-  change_config_field certificates "$certificate" "$key" || return 1
-  CERT_FILE="$certificate"
-  KEY_FILE="$key"
+  change_config_field server_name "$server_name" || return 1
+  REALITY_SERVER_NAME="$server_name"
   save_runtime_env || {
     err "配置已生效，但无法保存环境文件: $XRAY_ENV_FILE"
     return 1
   }
-  echo "[OK] 已更新证书和私钥路径，Xray 已重启"
+  echo "[OK] 已更新 REALITY 伪装域名，Xray 已重启"
 }
 
 change_xray_directory() {
@@ -1424,14 +1332,14 @@ show_config_menu() {
     echo
     echo "========== 配置管理 =========="
     echo "1) 更改监听端口"
-    echo "2) 更改证书和私钥文件位置"
+    echo "2) 更改 REALITY 伪装域名"
     echo "3) 更改 Xray 安装目录"
     echo "4) 更改域名"
     echo "0) 返回主菜单"
     read -r -p "请选择操作 [0-4]: " choice
     case "$choice" in
       1) change_port_or_domain port || echo "[ERR] 端口未更改" ;;
-      2) change_certificate_paths || echo "[ERR] 证书配置未更改" ;;
+      2) change_reality_server_name || echo "[ERR] REALITY 伪装域名未更改" ;;
       3) change_xray_directory || echo "[ERR] Xray 目录未更改" ;;
       4) change_port_or_domain domain || echo "[ERR] 域名未更改" ;;
       0) return 0 ;;
@@ -1447,23 +1355,7 @@ stop_xray() {
 
 start_xray() {
   require_root || return 1
-  local port
-  port="$(current_port)" || return 1
-  ufw_repair_for_port "$port" || return 1
   systemctl start "$SERVICE_NAME" && echo "[OK] Xray 已启动"
-}
-
-show_ufw_status_and_repair() {
-  local port
-
-  require_root || return 1
-  if ! command -v ufw >/dev/null 2>&1; then
-    err "未检测到 UFW；请先安装 ufw"
-    return 1
-  fi
-  ufw status verbose || return 1
-  port="$(current_port)" || return 1
-  ufw_repair_for_port "$port"
 }
 
 show_xray_logs() {
@@ -1483,12 +1375,9 @@ update_xray_latest() {
   local replacement
   local was_active=0
   local command_name
-  local current_port_value
 
   require_root || return 1
   require_runtime || return 1
-  current_port_value="$(current_port)" || return 1
-  ufw_repair_for_port "$current_port_value" || return 1
   for command_name in curl unzip python3; do
     if ! command -v "$command_name" >/dev/null 2>&1; then
       err "缺少依赖: $command_name"
@@ -1622,14 +1511,14 @@ update_info() {
     return 1
   fi
 
-  python3 - "$CONFIG_FILE" "$INFO_FILE" "$XRAY_DIR" "$XRAY_VERSION" "$domain" "$port" "$VLESS_FLOW" <<'PY'
+  python3 - "$CONFIG_FILE" "$INFO_FILE" "$XRAY_DIR" "$XRAY_VERSION" "$domain" "$port" "$VLESS_FLOW" "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" <<'PY'
 import json
 import os
 import sys
 import tempfile
 from urllib.parse import quote, urlencode
 
-config_file, info_file, xray_dir, version, domain, port, default_flow = sys.argv[1:8]
+config_file, info_file, xray_dir, version, domain, port, default_flow, public_key, default_short_id = sys.argv[1:10]
 
 def clients_from(config):
     try:
@@ -1640,29 +1529,29 @@ def clients_from(config):
         raise SystemExit("[ERR] clients 不是数组")
     return clients
 
-def make_link(uuid, remark, flow, alpn):
+def make_link(uuid, remark, flow, server_name, short_id):
     params = [("encryption", "none")]
     if flow:
         params.append(("flow", flow))
     params.extend([
-        ("security", "tls"),
+        ("security", "reality"),
+        ("sni", server_name),
+        ("fp", "chrome"),
+        ("pbk", public_key),
+        ("sid", short_id),
         ("type", "tcp"),
-        ("sni", domain),
     ])
-    if alpn:
-        params.append(("alpn", alpn))
     return f"vless://{uuid}@{domain}:{port}?{urlencode(params)}#{quote(remark, safe='')}"
 
 with open(config_file, "r", encoding="utf-8") as f:
     config = json.load(f)
 
 clients = clients_from(config)
-tls_settings = config.get("inbounds", [{}])[0].get("streamSettings", {}).get("tlsSettings", {})
-alpn = tls_settings.get("alpn", [])
-if isinstance(alpn, list):
-  alpn = ",".join(alpn)
-elif not isinstance(alpn, str):
-  alpn = ""
+reality = config.get("inbounds", [{}])[0].get("streamSettings", {}).get("realitySettings", {})
+server_names = reality.get("serverNames", [])
+server_name = server_names[0] if server_names else ""
+short_ids = reality.get("shortIds", [])
+short_id = short_ids[0] if short_ids else default_short_id
 os.makedirs(os.path.dirname(info_file) or ".", exist_ok=True)
 
 info_dir = os.path.dirname(info_file) or "."
@@ -1673,6 +1562,7 @@ try:
         f.write(f"Xray 版本: {version}\n")
         f.write(f"域名: {domain}\n")
         f.write(f"端口: {port}\n\n")
+        f.write(f"REALITY 伪装域名: {server_name}\n")
         f.write("VLESS 连接信息:\n")
         f.write("================\n\n")
         for client in clients:
@@ -1681,7 +1571,7 @@ try:
             flow = client.get("flow", default_flow)
             f.write(f"备注: {remark}\n")
             f.write(f"UUID: {uuid}\n")
-            f.write(f"VLESS 链接: {make_link(uuid, remark, flow, alpn)}\n\n")
+            f.write(f"VLESS 链接: {make_link(uuid, remark, flow, server_name, short_id)}\n\n")
     os.chmod(temp_path, 0o600)
     os.replace(temp_path, info_file)
 except Exception:
@@ -1851,36 +1741,36 @@ list_user() {
   fi
 
   echo "=== 当前用户列表 ==="
-  python3 - "$CONFIG_FILE" "$domain" "$port" "$VLESS_FLOW" <<'PY'
+  python3 - "$CONFIG_FILE" "$domain" "$port" "$VLESS_FLOW" "$REALITY_PUBLIC_KEY" "$REALITY_SHORT_ID" <<'PY'
 import json
 import sys
 from urllib.parse import quote, urlencode
 
-config_file, domain, port, default_flow = sys.argv[1:5]
+config_file, domain, port, default_flow, public_key, default_short_id = sys.argv[1:7]
 
-def make_link(uuid, remark, flow, alpn):
+def make_link(uuid, remark, flow, server_name, short_id):
     params = [("encryption", "none")]
     if flow:
         params.append(("flow", flow))
     params.extend([
-        ("security", "tls"),
+        ("security", "reality"),
+        ("sni", server_name),
+        ("fp", "chrome"),
+        ("pbk", public_key),
+        ("sid", short_id),
         ("type", "tcp"),
-        ("sni", domain),
     ])
-    if alpn:
-        params.append(("alpn", alpn))
     return f"vless://{uuid}@{domain}:{port}?{urlencode(params)}#{quote(remark, safe='')}"
 
 with open(config_file, "r", encoding="utf-8") as f:
     config = json.load(f)
 
 clients = config.get("inbounds", [{}])[0].get("settings", {}).get("clients", [])
-tls_settings = config.get("inbounds", [{}])[0].get("streamSettings", {}).get("tlsSettings", {})
-alpn = tls_settings.get("alpn", [])
-if isinstance(alpn, list):
-  alpn = ",".join(alpn)
-elif not isinstance(alpn, str):
-  alpn = ""
+reality = config.get("inbounds", [{}])[0].get("streamSettings", {}).get("realitySettings", {})
+server_names = reality.get("serverNames", [])
+server_name = server_names[0] if server_names else ""
+short_ids = reality.get("shortIds", [])
+short_id = short_ids[0] if short_ids else default_short_id
 if not clients:
     print("（暂无用户）")
     raise SystemExit(0)
@@ -1891,7 +1781,7 @@ for index, client in enumerate(clients, 1):
     flow = client.get("flow", default_flow)
     print(f"{index}. 备注: {remark}")
     print(f"   UUID: {uuid}")
-    print(f"   链接: {make_link(uuid, remark, flow, alpn)}")
+    print(f"   链接: {make_link(uuid, remark, flow, server_name, short_id)}")
     print()
 PY
 }
@@ -1964,7 +1854,6 @@ show_xray_menu() {
   echo "5) 启动 Xray"
   echo "6) 更新 Xray 到最新版"
   echo "7) 配置管理"
-  echo "8) 检查并修复 UFW 及 Xray 端口"
   echo "0) 返回主菜单"
   echo
 }
@@ -2003,7 +1892,7 @@ xray_menu() {
 
   while true; do
     show_xray_menu
-    read -r -p "请选择操作 [0-8]: " choice
+    read -r -p "请选择操作 [0-7]: " choice
 
     case "$choice" in
       1) uninstall ;;
@@ -2013,7 +1902,6 @@ xray_menu() {
       5) start_xray ;;
       6) update_xray_latest ;;
       7) show_config_menu ;;
-      8) show_ufw_status_and_repair ;;
       0) return 0 ;;
       *) echo "[ERR] 无效选项" ;;
     esac
@@ -2037,7 +1925,7 @@ EOFXUSER
   chmod 0700 "$XUSER_SCRIPT"
 }
 
-echo "========== Xray VLESS 自动部署脚本（UFW 优化版） =========="
+echo "========== Xray VLESS + REALITY 自动部署脚本 =========="
 
 if [ ! -f "$CONFIG_FILE_PATH" ]; then
   echo "==> 首次运行，需要配置"
@@ -2072,16 +1960,13 @@ echo "==> Xray 版本确认"
 detect_candidate_xray_version
 
 log "生成 Xray 配置"
-echo "    域名: $DOMAIN"
+echo "    连接地址: $DOMAIN"
 echo "    端口: $PORT"
-echo "    证书: $CERT_FILE"
-echo "    私钥: $KEY_FILE"
+echo "    REALITY 伪装域名: $REALITY_SERVER_NAME"
+echo "    REALITY 目标: $REALITY_DEST"
 echo "    Xray 目录: $XRAY_DIR"
 write_xray_config
 test_xray_config
-if ! ufw_repair_for_port "$PORT"; then
-  die "UFW 状态修复或 TCP 端口放行失败，未提交部署"
-fi
 if ! commit_xray_config; then
   rollback_deployment || err "自动回滚未能完整完成，请检查备份文件"
   die "写入 Xray 配置失败"
@@ -2106,7 +1991,7 @@ echo
 echo "========== 部署完成 =========="
 echo "$VLESS_LINK"
 echo "已保存到: $INFO_FILE"
-ok "xuser.sh 已生成: $XUSER_SCRIPT"
+ok "Reality 用户管理脚本已生成: $XUSER_SCRIPT"
 ok "环境配置已保存: $XRAY_ENV_FILE"
 ok "配置文件已保存: $CONFIG_FILE_PATH"
 echo

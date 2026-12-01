@@ -7,11 +7,11 @@
 ## 功能
 
 - 自动安装 Xray，生成 VLESS + TLS 配置。
+- 提供独立的 VLESS + REALITY 自动部署脚本，无需 TLS 证书。
 - 创建并启用 systemd 服务。
 - 生成客户端 UUID、VLESS 链接和用户信息文件。
 - 通过 `xuser.sh` 管理用户及 Xray 服务。
 - 支持从 GitHub 下载、使用自定义下载链接，或从本地 ZIP 文件安装。
-- 提供独立的 `xray_vless_auto_ufw.sh`，用于检查和修复 UFW 状态及 Xray TCP 端口规则。
 
 ## 快速开始
 
@@ -40,17 +40,37 @@ KEY_FILE="/path/to/privkey.pem"
 
 `DOMAIN` 必须与证书中的域名匹配。使用 Let's Encrypt 证书时，通常应将 `CERT_FILE` 指向 `fullchain.pem`。
 
-### UFW 专用版本
+### REALITY 版本
 
-Debian、Ubuntu 等使用 UFW 的系统可选择独立脚本：
+`xray_vless_auto_reality.sh` 是独立的 VLESS + REALITY 部署脚本，不需要准备 TLS 证书或私钥。首次运行会生成 `/root/xray_reality_install.conf` 配置模板：
 
 ```bash
-bash xray_vless_auto_ufw.sh
+bash xray_vless_auto_reality.sh
 ```
 
-此版本使用独立的默认配置文件 `/root/xray_install_ufw.conf`。部署前会确认 UFW 放行 Xray 配置中的 TCP 端口；如果 UFW 尚未启用，会先尝试识别当前 SSH 连接端口或 `sshd` 配置端口，添加 SSH 放行规则后再启用，避免因启用防火墙而中断 SSH。无法识别 SSH 端口时会停止该修复并提示设置 `UFW_SSH_PORT`，不会盲目启用 UFW。
+配置至少需要设置客户端连接用的服务器地址和监听端口，并按网络环境选择 REALITY 伪装域名及目标：
 
-UFW 未安装时脚本会提示并跳过 UFW 管理，不会擅自安装或启用防火墙。管理脚本的“检查并修复 UFW 及 Xray 端口”选项可重新检查规则。卸载时不会删除 UFW 规则，因为规则可能在部署前已存在或被其他服务共用。UFW 规则只表示本机防火墙允许该端口，不代表云平台安全组或上游网络已放行；还需在相应平台开放同一 TCP 端口。
+```bash
+DOMAIN="你的服务器域名或IPv4地址"
+PORT="443"
+REALITY_SERVER_NAME="www.microsoft.com"
+REALITY_DEST="www.microsoft.com:443"
+```
+
+之后用配置文件部署：
+
+```bash
+bash xray_vless_auto_reality.sh /root/xray_reality_install.conf
+```
+
+脚本会生成 REALITY 密钥和 short ID，在部署信息中输出含 `pbk`、`sid`、`sni` 和 `fp` 参数的 VLESS 链接。重跑部署时会沿用已有 REALITY 私钥和 short ID，以免现有客户端链接失效。REALITY 版本使用独立的 `/root/xray_reality/`、`/root/xray_reality_info.txt`、`/root/xuser_reality.sh`、`/root/.xray_reality_env` 和 `xray-reality.service`，可与 TLS 版本并行部署。管理用户和服务：
+
+```bash
+bash /root/xuser_reality.sh
+systemctl status xray-reality
+```
+
+`REALITY_SERVER_NAME` 必须是 `REALITY_DEST` 目标站点可接受的 SNI。未通过 REALITY 验证的连接会被转发到 `REALITY_DEST`，因此请理解目标站点的转发行为，选择与伪装域名匹配且可访问的目标；不要把服务器配置成不受控的通用转发器。
 
 ### 2. 执行部署
 
@@ -125,9 +145,20 @@ systemctl status xray-relay
 | `XRAY_ENV_FILE` | 管理脚本使用的环境文件 | `/root/.xray_env` |
 | `SYSTEMD_DIR` | systemd unit 文件目录 | `/etc/systemd/system` |
 | `SERVICE_NAME` | systemd 服务名称 | `xray` |
-| `UFW_SSH_PORT` | UFW 启用前需放行的 SSH 端口；`auto` 时优先识别当前 SSH 连接，其次读取 `sshd` 配置 | `auto`（UFW 版） |
 
 `XRAY_ARCH` 可设置为 `64`、`arm64-v8a`、`arm32-v7a` 等 Xray 发布包架构名。使用本地 ZIP 安装时，压缩包中必须包含 `xray` 可执行文件。
+
+REALITY 脚本的配置文件另外支持以下参数：
+
+| 参数 | 说明 | 默认值 |
+|---|---|---|
+| `DOMAIN` | 客户端连接的服务器域名或 IPv4 地址 | 必填 |
+| `PORT` | Xray 监听端口 | 必填 |
+| `REALITY_SERVER_NAME` | REALITY 握手使用的伪装 SNI 域名 | `www.microsoft.com` |
+| `REALITY_DEST` | REALITY 未认证握手转发目标，格式为 `域名:端口` | `www.microsoft.com:443` |
+| `REALITY_SHORT_ID` | 自定义 short ID；留空时生成或沿用已有值 | 自动生成 |
+| `XRAY_DIR` | Reality 版本的独立安装目录 | `/root/xray_reality` |
+| `SERVICE_NAME` | Reality 版本的 systemd 服务名称 | `xray-reality` |
 
 入口服务器脚本另外使用以下出口节点参数：
 
