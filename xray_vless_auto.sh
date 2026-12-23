@@ -255,8 +255,8 @@ validate_config() {
     1) ;;
     2)
       [ -n "$XRAY_URL" ] || die "INSTALL_SOURCE=2 时必须填写 XRAY_URL"
-      [[ "$XRAY_URL" =~ ^https?://[^[:space:]]+$ ]] ||
-        die "XRAY_URL 必须是有效的 HTTP 或 HTTPS URL"
+      [[ "$XRAY_URL" =~ ^https://[^[:space:]]+$ ]] ||
+        die "XRAY_URL 必须是有效的 HTTPS URL"
       ;;
     3)
       [ -n "$XRAY_ZIP_LOCAL" ] || die "INSTALL_SOURCE=3 时必须填写 XRAY_ZIP_LOCAL"
@@ -475,14 +475,15 @@ config = {
                         },
                     ],
                     "minVersion": "1.3",
-                    "cipherSuites": "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384",
-                    "alpn": ["h2"],
+                    "cipherSuites": "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256",
+                    "alpn": ["h2", "http/1.1"],
                     "preferServerCipherSuites": False,
                     "rejectUnknownSni": True,
                 },
                 "sockopt": {
                     "tcpFastOpen": True,
                     "tcpKeepAliveIdle": 60,
+                    "tcpKeepAliveInterval": 30,
                     "tcpNoDelay": True,
                 },
             },
@@ -490,10 +491,51 @@ config = {
     ],
     "outbounds": [
         {
+            "tag": "direct",
             "protocol": "freedom",
             "settings": {},
+            "sockopt": {
+                "domainStrategy": "UseIPv4",
+                "tcpFastOpen": True,
+                "tcpKeepAliveIdle": 60,
+                "tcpKeepAliveInterval": 30,
+                "tcpNoDelay": True,
+            },
+        },
+        {
+            "tag": "block",
+            "protocol": "freedom",
+            "settings": {
+                "firewall": [
+                    {
+                        "action": "block",
+                    },
+                ],
+            },
         },
     ],
+    "routing": {
+        "domainStrategy": "AsIs",
+        "rules": [
+            {
+                "type": "field",
+                "ip": [
+                    "0.0.0.0/8",
+                    "10.0.0.0/8",
+                    "127.0.0.0/8",
+                    "169.254.0.0/16",
+                    "172.16.0.0/12",
+                    "192.168.0.0/16",
+                    "224.0.0.0/4",
+                    "240.0.0.0/4",
+                    "::1/128",
+                    "fc00::/7",
+                    "fe80::/10",
+                ],
+                "outboundTag": "block",
+            },
+        ],
+    },
 }
 
 directory = os.path.dirname(path) or "."
@@ -641,7 +683,22 @@ Type=simple
 ExecStart="$XRAY_BIN" run -config "$CONFIG_FILE"
 Restart=on-failure
 RestartSec=10
+RestartPreventExitStatus=1
+UMask=0077
 LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
@@ -1028,7 +1085,22 @@ Type=simple
 ExecStart="$BIN" run -config "$CONFIG_FILE"
 Restart=on-failure
 RestartSec=10
+RestartPreventExitStatus=1
+UMask=0077
 LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=full
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 
 [Install]
 WantedBy=multi-user.target
