@@ -362,7 +362,7 @@ prepare_xray_zip() {
     cp "$XRAY_ZIP_LOCAL" "$TMP_DIR/xray.zip"
   else
     curl --fail --location --retry 3 --connect-timeout 15 --max-time 180 --show-error \
-      --proto '=https,http' --proto-redir '=https,http' \
+      --proto '=https' --proto-redir '=https' \
       --output "$TMP_DIR/xray.zip" "$XRAY_URL"
   fi
 }
@@ -766,6 +766,8 @@ if isinstance(alpn, list):
 elif not isinstance(alpn, str):
     alpn = ""
 clients = inbound.get("settings", {}).get("clients", [])
+if not isinstance(clients, list) or any(not isinstance(client, dict) for client in clients):
+    raise SystemExit("[ERR] 配置文件中的 clients 格式无效")
 first_link = ""
 
 os.makedirs(os.path.dirname(info_file) or ".", exist_ok=True)
@@ -915,11 +917,26 @@ if field in ("domain", "certificate", "key"):
         certificates = tls_settings.get("certificates", [])
         if not isinstance(certificates, list) or not certificates or not isinstance(certificates[0], dict):
             raise SystemExit("[ERR] 配置文件中没有有效的证书设置")
-        value = certificates[0].get("certificate" if field == "certificate" else "key")
+        value = certificates[0].get("certificateFile" if field == "certificate" else "keyFile")
 else:
     value = inbound.get("port")
 print(value or "")
 PY
+}
+
+get_info_value() {
+  local key="$1"
+  local value
+
+  if [ ! -r "$INFO_FILE" ]; then
+    err "找不到或无法读取信息文件: $INFO_FILE"
+    return 1
+  fi
+  value="$(awk -F': ' -v key="$key" '$1 == key { print $2; found=1; exit } END { if (!found) exit 1 }' "$INFO_FILE")" || {
+    err "无法从信息文件读取: $key"
+    return 1
+  }
+  printf '%s\n' "$value"
 }
 
 current_domain() {
@@ -1143,10 +1160,17 @@ try:
             if not isinstance(certificates, list) or not certificates or not isinstance(certificates[0], dict):
                 raise ValueError("配置文件中没有有效的证书设置")
             if field == "certificates":
-                certificates[0]["certificate"] = value
-                certificates[0]["key"] = extra
+                certificates[0].pop("certificate", None)
+                certificates[0].pop("key", None)
+                certificates[0]["certificateFile"] = value
+                certificates[0]["keyFile"] = extra
             else:
-                certificates[0]["certificate" if field == "certificate" else "key"] = value
+                if field == "certificate":
+                    certificates[0].pop("certificate", None)
+                    certificates[0]["certificateFile"] = value
+                else:
+                    certificates[0].pop("key", None)
+                    certificates[0]["keyFile"] = value
 except (KeyError, IndexError, TypeError, ValueError) as exc:
     raise SystemExit(f"[ERR] 无法更新配置: {exc}")
 
@@ -1392,8 +1416,14 @@ update_xray_latest() {
   local arch
   local update_dir
   local candidate
+  local candidate_config
   local backup
   local replacement
+  local config_backup
+  local config_replacement
+  local migration_changed
+  local config_replaced=0
+  local rollback_failed=0
   local was_active=0
   local command_name
 
@@ -1450,7 +1480,79 @@ update_xray_latest() {
     return 1
   fi
   chmod 0755 "$candidate"
-  if ! "$candidate" run -test -config "$CONFIG_FILE"; then
+  candidate_config="$update_dir/config.json"
+  migration_changed="$(python3 - "$CONFIG_FILE" "$candidate_config" <<'PY'
+import json
+import os
+import sys
+import tempfile
+
+source_path, destination_path = sys.argv[1:3]
+try:
+    with open(source_path, "r", encoding="utf-8") as f:
+        config = json.load(f)
+except (OSError, json.JSONDecodeError) as exc:
+    raise SystemExit(f"[ERR] 无法读取现有配置，拒绝更新: {exc}")
+
+if not isinstance(config, dict):
+    raise SystemExit("[ERR] 现有配置格式无效，拒绝更新")
+outbounds = config.get("outbounds", [])
+if not isinstance(outbounds, list):
+    raise SystemExit("[ERR] 现有配置中的 outbounds 格式无效，拒绝更新")
+
+changed = False
+for outbound in outbounds:
+    if not isinstance(outbound, dict):
+        raise SystemExit("[ERR] 现有配置中的 outbound 格式无效，拒绝更新")
+
+    protocol = outbound.get("protocol")
+    if protocol == "blackhole":
+        outbound["protocol"] = "freedom"
+        outbound["settings"] = {"firewall": [{"action": "block"}]}
+        changed = True
+
+    if "mux" in outbound:
+        mux = outbound.pop("mux")
+        changed = True
+        if protocol in ("vless", "vmess"):
+            if not isinstance(mux, dict):
+                raise SystemExit("[ERR] 现有配置中的 mux 格式无效，拒绝更新")
+            settings = outbound.setdefault("settings", {})
+            if not isinstance(settings, dict):
+                raise SystemExit("[ERR] 现有配置中的 outbound settings 格式无效，拒绝更新")
+            settings.setdefault("multiplex", mux)
+
+if changed:
+    directory = os.path.dirname(destination_path) or "."
+    fd, temp_path = tempfile.mkstemp(prefix=".config.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(config, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(temp_path, destination_path)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
+        raise
+print("1" if changed else "0")
+PY
+)" || {
+    err "迁移旧版配置失败，未更新"
+    rm -f "$replacement"
+    rm -rf "$update_dir"
+    return 1
+  }
+  if [ "$migration_changed" -eq 0 ]; then
+    cp -p "$CONFIG_FILE" "$candidate_config" || {
+      err "无法准备配置文件，未更新"
+      rm -f "$replacement"
+      rm -rf "$update_dir"
+      return 1
+    }
+  fi
+  if ! "$candidate" run -test -config "$candidate_config"; then
     err "最新版无法通过当前配置校验，未更新"
     rm -f "$replacement"
     rm -rf "$update_dir"
@@ -1473,25 +1575,85 @@ update_xray_latest() {
     fi
   fi
 
-  if ! install -m 0755 "$candidate" "$replacement" || ! mv -f "$replacement" "$BIN"; then
-    err "替换 Xray 二进制失败"
-    rm -f "$replacement"
-    if [ "$was_active" -eq 1 ]; then
-      systemctl start "$SERVICE_NAME" || err "旧版 Xray 服务未能恢复启动"
-    fi
-    rm -rf "$update_dir"
-    return 1
-  fi
-  if [ "$was_active" -eq 1 ] && ! systemctl start "$SERVICE_NAME"; then
-    err "最新版启动失败，正在恢复旧版本"
-    if ! install -m 0755 "$backup" "$replacement" || ! mv -f "$replacement" "$BIN"; then
-      err "旧版 Xray 二进制恢复失败"
+  if [ "$migration_changed" -eq 1 ]; then
+    config_backup="$update_dir/config.old"
+    config_replacement="$(mktemp "${CONFIG_FILE}.new.XXXXXX")" || {
+      err "无法准备迁移后的配置文件，未执行更新"
+      if [ "$was_active" -eq 1 ]; then
+        systemctl start "$SERVICE_NAME" || err "旧版 Xray 服务未能恢复启动"
+      fi
+      rm -f "$replacement"
+      rm -rf "$update_dir"
+      return 1
+    }
+    if ! cp -a "$CONFIG_FILE" "$config_backup" ||
+      ! install -m 0600 "$candidate_config" "$config_replacement"; then
+      err "无法准备迁移后的配置文件，未执行更新"
+      rm -f "$config_replacement"
+      if [ "$was_active" -eq 1 ]; then
+        systemctl start "$SERVICE_NAME" || err "旧版 Xray 服务未能恢复启动"
+      fi
       rm -f "$replacement"
       rm -rf "$update_dir"
       return 1
     fi
-    systemctl start "$SERVICE_NAME" || err "旧版 Xray 服务未能恢复启动"
-    rm -rf "$update_dir"
+    if ! mv -f "$config_replacement" "$CONFIG_FILE"; then
+      err "无法安装迁移后的配置文件，未执行更新"
+      rm -f "$config_replacement"
+      if [ "$was_active" -eq 1 ]; then
+        systemctl start "$SERVICE_NAME" || err "旧版 Xray 服务未能恢复启动"
+      fi
+      rm -f "$replacement"
+      rm -rf "$update_dir"
+      return 1
+    fi
+    config_replaced=1
+  fi
+
+  if ! install -m 0755 "$candidate" "$replacement" || ! mv -f "$replacement" "$BIN"; then
+    err "替换 Xray 二进制失败"
+    rm -f "$replacement"
+    if [ "$config_replaced" -eq 1 ]; then
+      if ! cp -a "$config_backup" "$CONFIG_FILE"; then
+        err "旧配置恢复失败，备份保留在: $config_backup"
+        rollback_failed=1
+      fi
+    fi
+    if [ "$was_active" -eq 1 ]; then
+      if ! systemctl start "$SERVICE_NAME"; then
+        err "旧版 Xray 服务未能恢复启动"
+        rollback_failed=1
+      fi
+    fi
+    if [ "$rollback_failed" -eq 0 ]; then
+      rm -rf "$update_dir"
+    else
+      err "更新备份保留在: $update_dir"
+    fi
+    return 1
+  fi
+  if [ "$was_active" -eq 1 ] && ! systemctl start "$SERVICE_NAME"; then
+    err "最新版启动失败，正在恢复旧版本"
+    if [ "$config_replaced" -eq 1 ]; then
+      if ! cp -a "$config_backup" "$CONFIG_FILE"; then
+        err "旧配置恢复失败，备份保留在: $config_backup"
+        rollback_failed=1
+      fi
+    fi
+    if ! install -m 0755 "$backup" "$replacement" || ! mv -f "$replacement" "$BIN"; then
+      err "旧版 Xray 二进制恢复失败"
+      rm -f "$replacement"
+      rollback_failed=1
+    elif ! systemctl start "$SERVICE_NAME"; then
+      err "旧版 Xray 服务未能恢复启动"
+      rollback_failed=1
+    fi
+    if [ "$rollback_failed" -eq 0 ]; then
+      rm -rf "$update_dir"
+    else
+      err "更新备份保留在: $update_dir"
+      return 1
+    fi
     return 1
   fi
 
@@ -1548,6 +1710,8 @@ def clients_from(config):
         raise SystemExit(f"[ERR] 无法读取 clients: {exc}")
     if not isinstance(clients, list):
         raise SystemExit("[ERR] clients 不是数组")
+    if any(not isinstance(client, dict) for client in clients):
+        raise SystemExit("[ERR] clients 中包含无效用户对象")
     return clients
 
 def make_link(uuid, remark, flow, alpn):
@@ -1654,6 +1818,8 @@ except (KeyError, IndexError, TypeError) as exc:
 
 if not isinstance(clients, list):
     raise SystemExit("[ERR] clients 不是数组")
+if any(not isinstance(client, dict) for client in clients):
+    raise SystemExit("[ERR] clients 中包含无效用户对象")
 if any(client.get("email") == remark for client in clients):
     raise SystemExit("[ERR] 备注已存在")
 
@@ -1728,6 +1894,9 @@ try:
 except (KeyError, IndexError, TypeError) as exc:
     raise SystemExit(f"[ERR] 无法读取 clients: {exc}")
 
+if not isinstance(clients, list) or any(not isinstance(client, dict) for client in clients):
+    raise SystemExit("[ERR] clients 格式无效")
+
 new_clients = [
     client for client in clients
     if client.get("id") != key and client.get("email") != key
@@ -1785,6 +1954,8 @@ with open(config_file, "r", encoding="utf-8") as f:
     config = json.load(f)
 
 clients = config.get("inbounds", [{}])[0].get("settings", {}).get("clients", [])
+if not isinstance(clients, list) or any(not isinstance(client, dict) for client in clients):
+    raise SystemExit("[ERR] clients 格式无效")
 tls_settings = config.get("inbounds", [{}])[0].get("streamSettings", {}).get("tlsSettings", {})
 alpn = tls_settings.get("alpn", [])
 if isinstance(alpn, list):
